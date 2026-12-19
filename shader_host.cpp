@@ -14,7 +14,11 @@
 #include <fstream>
 #include <sstream>
 
-#include "dobby.h"   // 来自 Dobby 项目
+#include <link.h>
+#include <elf.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #define TAG "ShaderHost"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
@@ -153,11 +157,57 @@ static EGLBoolean my_swap(EGLDisplay dpy, EGLSurface surf) {
     return g_origSwap(dpy, surf);
 }
 
+// ---- 无第三方依赖的 GOT/PLT hook：改写各已加载库里 eglSwapBuffers 的导入槽 ----
+static int g_patched = 0;
+
+static void patch_relocs(ElfW(Addr) base, const ElfW(Rela)* rel, size_t bytes,
+                         const ElfW(Sym)* symtab, const char* strtab) {
+    for (size_t i = 0; i < bytes / sizeof(ElfW(Rela)); i++) {
+        unsigned type = ELF64_R_TYPE(rel[i].r_info);
+        if (type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_GLOB_DAT) continue;
+        const char* name = strtab + symtab[ELF64_R_SYM(rel[i].r_info)].st_name;
+        if (strcmp(name, "eglSwapBuffers") != 0) continue;
+        void** slot = (void**)(base + rel[i].r_offset);
+        uintptr_t page = (uintptr_t)slot & ~(uintptr_t)(sysconf(_SC_PAGESIZE) - 1);
+        if (mprotect((void*)page, sysconf(_SC_PAGESIZE), PROT_READ | PROT_WRITE) != 0) continue;
+        *slot = (void*)my_swap;
+        g_patched++;
+    }
+}
+
+static int phdr_cb(struct dl_phdr_info* info, size_t, void*) {
+    if (info->dlpi_name && strstr(info->dlpi_name, "shader_host")) return 0;
+    const ElfW(Dyn)* dyn = nullptr;
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
+            dyn = (const ElfW(Dyn)*)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    if (!dyn) return 0;
+
+    auto fix = [&](uintptr_t v) { return v < (uintptr_t)info->dlpi_addr ? v + info->dlpi_addr : v; };
+    const ElfW(Sym)* symtab = nullptr; const char* strtab = nullptr;
+    const ElfW(Rela)* jmprel = nullptr; const ElfW(Rela)* rela = nullptr;
+    size_t pltsz = 0, relasz = 0;
+    for (; dyn->d_tag != DT_NULL; dyn++) {
+        switch (dyn->d_tag) {
+            case DT_SYMTAB:   symtab = (const ElfW(Sym)*)fix(dyn->d_un.d_ptr); break;
+            case DT_STRTAB:   strtab = (const char*)fix(dyn->d_un.d_ptr); break;
+            case DT_JMPREL:   jmprel = (const ElfW(Rela)*)fix(dyn->d_un.d_ptr); break;
+            case DT_PLTRELSZ: pltsz = dyn->d_un.d_val; break;
+            case DT_RELA:     rela = (const ElfW(Rela)*)fix(dyn->d_un.d_ptr); break;
+            case DT_RELASZ:   relasz = dyn->d_un.d_val; break;
+        }
+    }
+    if (!symtab || !strtab) return 0;
+    if (jmprel && pltsz) patch_relocs(info->dlpi_addr, jmprel, pltsz, symtab, strtab);
+    if (rela && relasz)  patch_relocs(info->dlpi_addr, rela, relasz, symtab, strtab);
+    return 0;
+}
+
 static void install_hook() {
-    if (DobbyHook((void*)eglSwapBuffers, (void*)my_swap, (void**)&g_origSwap) == 0)
-        LOGI("eglSwapBuffers hooked");
-    else
-        LOGE("hook failed");
+    g_origSwap = (SwapFn)eglSwapBuffers;   // 真正的 libEGL 实现
+    dl_iterate_phdr(phdr_cb, nullptr);
+    if (g_patched > 0) LOGI("eglSwapBuffers hooked in %d slot(s)", g_patched);
+    else               LOGE("hook failed: no eglSwapBuffers import found");
 }
 
 __attribute__((constructor)) static void on_load() { install_hook(); }

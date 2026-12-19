@@ -11,9 +11,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch Dobby
-        run: git clone --depth 1 https://github.com/jmpews/Dobby.git dobby
-
       - name: Configure
         run: |
           cmake -B build \
