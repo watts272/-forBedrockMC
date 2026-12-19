@@ -14,6 +14,7 @@
 #include <fstream>
 #include <sstream>
 
+#include <dlfcn.h>
 #include <link.h>
 #include <elf.h>
 #include <string.h>
@@ -26,8 +27,14 @@
 
 // 着色器文件位置：游戏自己的外部存储目录（游戏进程有读权限）。
 // 把 filter.vert / filter.frag 放到这里。
-static const char* VERT_PATH = "/sdcard/Android/data/com.mojang.minecraftpe/files/filter.vert";
-static const char* FRAG_PATH = "/sdcard/Android/data/com.mojang.minecraftpe/files/filter.frag";
+// 默认优先用「.so 所在目录」，失败时退回下面的固定目录（可自行修改）。
+#define FALLBACK_DIR "/sdcard/Android/data/com.mojang.minecraftpe/files/"
+static std::string g_vertPathS = FALLBACK_DIR "filter.vert";
+static std::string g_fragPathS = FALLBACK_DIR "filter.frag";
+#define VERT_PATH g_vertPathS.c_str()
+#define FRAG_PATH g_fragPathS.c_str()
+
+static void resolve_paths();
 
 typedef EGLBoolean (*SwapFn)(EGLDisplay, EGLSurface);
 static SwapFn g_origSwap = nullptr;
@@ -64,26 +71,45 @@ static GLuint compile(GLenum type, const std::string& src) {
     return s;
 }
 
+#include <sys/stat.h>
+static time_t g_lastMtime = 0;
+static int    g_frame = 0;
+
+static time_t file_mtime(const char* p) {
+    struct stat st;
+    return stat(p, &st) == 0 ? st.st_mtime : 0;
+}
+
+// 编译并替换着色器程序；失败时保留旧程序（调参写错了也不会黑屏/崩溃）
+static bool reload_program() {
+    std::string vs, fs;
+    if (!read_file(VERT_PATH, vs) || !read_file(FRAG_PATH, fs)) return false;
+    GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+    if (!v || !f) { if (v) glDeleteShader(v); if (f) glDeleteShader(f); return false; }
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v); glAttachShader(p, f);
+    glLinkProgram(p);
+    glDeleteShader(v); glDeleteShader(f);
+    GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024]; glGetProgramInfoLog(p, sizeof log, nullptr, log);
+        LOGE("link failed: %s", log); glDeleteProgram(p); return false;
+    }
+    if (g_prog) glDeleteProgram(g_prog);
+    g_prog = p;
+    g_uRes   = glGetUniformLocation(g_prog, "uResolution");
+    g_uTime  = glGetUniformLocation(g_prog, "uTime");
+    g_uScene = glGetUniformLocation(g_prog, "uScene");
+    g_lastMtime = file_mtime(FRAG_PATH);
+    LOGI("shader (re)loaded");
+    return true;
+}
+
 static bool init_gl() {
     const char* ver = (const char*)glGetString(GL_VERSION);
     LOGI("GL_VERSION: %s", ver ? ver : "(null)");
     if (!ver || !strstr(ver, "OpenGL ES 3")) { LOGE("context is not GLES3, abort"); return false; }
-    std::string vs, fs;
-    if (!read_file(VERT_PATH, vs) || !read_file(FRAG_PATH, fs)) return false;
-    GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
-    if (!v || !f) return false;
-    g_prog = glCreateProgram();
-    glAttachShader(g_prog, v); glAttachShader(g_prog, f);
-    glLinkProgram(g_prog);
-    glDeleteShader(v); glDeleteShader(f);
-    GLint ok = 0; glGetProgramiv(g_prog, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[1024]; glGetProgramInfoLog(g_prog, sizeof log, nullptr, log);
-        LOGE("link failed: %s", log); return false;
-    }
-    g_uRes   = glGetUniformLocation(g_prog, "uResolution");
-    g_uTime  = glGetUniformLocation(g_prog, "uTime");
-    g_uScene = glGetUniformLocation(g_prog, "uScene");
+    if (!reload_program()) return false;
     glGenVertexArrays(1, &g_vao);
     glGenTextures(1, &g_tex);
     g_t0 = now_sec();
@@ -155,7 +181,14 @@ static void apply_filter(EGLDisplay dpy, EGLSurface surf) {
 static EGLBoolean my_swap(EGLDisplay dpy, EGLSurface surf) {
     if (!g_failed && eglGetCurrentContext() != EGL_NO_CONTEXT) {
         if (!g_inited) { g_inited = init_gl(); if (!g_inited) g_failed = true; }
-        if (g_inited) apply_filter(dpy, surf);
+        if (g_inited) {
+            // 热重载：约每 30 帧检查一次 filter.frag 是否被修改
+            if (++g_frame % 30 == 0) {
+                time_t m = file_mtime(FRAG_PATH);
+                if (m && m != g_lastMtime) reload_program();
+            }
+            apply_filter(dpy, surf);
+        }
     }
     return g_origSwap(dpy, surf);
 }
@@ -215,4 +248,22 @@ static void install_hook() {
     else               LOGE("hook failed: no eglSwapBuffers import found");
 }
 
-__attribute__((constructor)) static void on_load() { install_hook(); }
+__attribute__((constructor)) static void on_load() { resolve_paths(); install_hook(); }
+
+// 以本 .so 所在目录作为着色器目录
+static void resolve_paths() {
+    Dl_info info;
+    if (dladdr((void*)&on_load, &info) && info.dli_fname) {
+        std::string so = info.dli_fname;
+        size_t slash = so.find_last_of('/');
+        if (slash != std::string::npos) {
+            std::string dir = so.substr(0, slash + 1);
+            if (access((dir + "filter.frag").c_str(), R_OK) == 0 &&
+                access((dir + "filter.vert").c_str(), R_OK) == 0) {
+                g_vertPathS = dir + "filter.vert";
+                g_fragPathS = dir + "filter.frag";
+            }
+        }
+    }
+    LOGI("shader dir: %s", g_fragPathS.c_str());
+}
