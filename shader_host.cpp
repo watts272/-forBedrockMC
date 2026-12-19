@@ -65,6 +65,9 @@ static GLuint compile(GLenum type, const std::string& src) {
 }
 
 static bool init_gl() {
+    const char* ver = (const char*)glGetString(GL_VERSION);
+    LOGI("GL_VERSION: %s", ver ? ver : "(null)");
+    if (!ver || !strstr(ver, "OpenGL ES 3")) { LOGE("context is not GLES3, abort"); return false; }
     std::string vs, fs;
     if (!read_file(VERT_PATH, vs) || !read_file(FRAG_PATH, fs)) return false;
     GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
@@ -112,7 +115,7 @@ static void apply_filter(EGLDisplay dpy, EGLSurface surf) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindTexture(GL_TEXTURE_2D, g_tex);
     if (w != g_w || h != g_h) {
-        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, w, h, 0);
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, w, h, 0);  // RGB 对有无 alpha 的表面都合法
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -176,7 +179,9 @@ static void patch_relocs(ElfW(Addr) base, const ElfW(Rela)* rel, size_t bytes,
 }
 
 static int phdr_cb(struct dl_phdr_info* info, size_t, void*) {
-    if (info->dlpi_name && strstr(info->dlpi_name, "shader_host")) return 0;
+    // 只改游戏本体的导入表。系统库（如 libhwui）也会调用 eglSwapBuffers，
+    // 误改它们会让我们的 GL 代码跑在别的线程/上下文里，导致崩溃。
+    if (!info->dlpi_name || !strstr(info->dlpi_name, "libminecraftpe")) return 0;
     const ElfW(Dyn)* dyn = nullptr;
     for (int i = 0; i < info->dlpi_phnum; i++)
         if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
